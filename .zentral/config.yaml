@@ -1,0 +1,19 @@
+includeAgentsMd: false
+systemPrompt: >-
+  Follow existing Go conventions and keep changes focused. Build and test with the
+  Go version declared in go.mod; the SQLite dependency requires CGO. Runtime
+  integrations may need desktop services that are unavailable in isolated tests.
+environment:
+  image:
+    source: repository
+    dockerfilePath: Dockerfile
+    context: .
+    target: build
+  requiredTools:
+    - go
+    - gcc
+commands:
+  build: go build -mod=readonly -buildvcs=false -trimpath -o /tmp/elephant ./cmd/elephant/elephant.go
+  test: go test -mod=readonly ./...
+rules:
+  - Keep changes focused and avoid relying on desktop services in isolated tests.
