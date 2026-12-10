@@ -33,7 +33,12 @@ var symbolsdata string
 
 var (
 	paused       atomic.Bool
-	saveFileChan = make(chan struct{})
+	clearGen     atomic.Uint64
+	saveFileChan = make(chan struct{}, 1)
+	cmdTimeout   = 5 * time.Second
+	ocrTimeout   = 15 * time.Second
+	cmdWaitDelay = 200 * time.Millisecond
+	saveDebounce = 5 * time.Second
 )
 
 const StateEditable = "editable"

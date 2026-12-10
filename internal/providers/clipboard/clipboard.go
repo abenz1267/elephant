@@ -135,7 +135,7 @@ func updateImage(out []byte) {
 		}
 	}
 
-	saveFileChan <- struct{}{}
+	scheduleSave()
 }
 
 func updateText(text string) bool {
@@ -210,7 +210,7 @@ func updateText(text string) bool {
 		}
 	}
 
-	saveFileChan <- struct{}{}
+	scheduleSave()
 	return true
 }
 

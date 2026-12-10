@@ -44,18 +44,21 @@ func Setup() {
 	}
 
 	initUnicodeSymbols()
+
+	mu.Lock()
 	loadFromFile()
+	setupModes()
+	historyCount := len(clipboardhistory)
+	mu.Unlock()
 
 	go handleChange()
 	go handleSaveToFile()
 
-	if config.AutoCleanup != 0 {
+	if config.AutoCleanup > 0 {
 		go cleanup()
 	}
 
-	setupModes()
-
-	slog.Info(Name, "history", len(clipboardhistory), "time", time.Since(start))
+	slog.Info(Name, "history", historyCount, "time", time.Since(start))
 }
 
 func setupModes() {
@@ -117,6 +120,10 @@ func Available() bool {
 }
 
 func cleanup() {
+	if config == nil || config.AutoCleanup <= 0 {
+		return
+	}
+
 	for {
 		time.Sleep(time.Duration(config.AutoCleanup) * time.Minute)
 
@@ -185,7 +192,7 @@ func saveToFile() {
 }
 
 func saveToFileLocked() {
-	if len(clipboardhistory) > config.MaxItems {
+	if config != nil && len(clipboardhistory) > config.MaxItems {
 		trim()
 	}
 
@@ -210,14 +217,28 @@ func saveToFileLocked() {
 	}
 }
 
+func scheduleSave() {
+	select {
+	case saveFileChan <- struct{}{}:
+	default:
+	}
+}
+
 func handleSaveToFile() {
-	timer := time.NewTimer(time.Second * 5)
+	runSaveToFile(nil)
+}
+
+func runSaveToFile(stop <-chan struct{}) {
+	timer := time.NewTimer(saveDebounce)
+	defer timer.Stop()
 	do := false
 
 	for {
 		select {
+		case <-stop:
+			return
 		case <-saveFileChan:
-			timer.Reset(time.Second * 5)
+			timer.Reset(saveDebounce)
 			do = true
 		case <-timer.C:
 			if do {
@@ -230,13 +251,21 @@ func handleSaveToFile() {
 
 func trim() {
 	oldest := ""
-	oldestTime := time.Now()
+	var oldestTime time.Time
 
 	for k, v := range clipboardhistory {
-		if v.Time.Before(oldestTime) {
+		if v == nil {
+			delete(clipboardhistory, k)
+			return
+		}
+		if oldest == "" || v.Time.Before(oldestTime) {
 			oldest = k
 			oldestTime = v.Time
 		}
+	}
+
+	if oldest == "" {
+		return
 	}
 
 	if clipboardhistory[oldest].Img != "" {
@@ -300,6 +329,9 @@ func HideFromProviderlist() bool {
 }
 
 func State(provider string) *pb.ProviderStateResponse {
+	mu.Lock()
+	defer mu.Unlock()
+
 	states := []string{currentMode}
 	actions := []string{}
 
@@ -307,7 +339,7 @@ func State(provider string) *pb.ProviderStateResponse {
 		i := slices.Index(availableModes, currentMode)
 		i = i + 1
 
-		if i == len(availableModes) {
+		if i >= len(availableModes) {
 			i = 0
 		}
 
