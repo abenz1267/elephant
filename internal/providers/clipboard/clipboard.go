@@ -140,7 +140,7 @@ func updateImage(out []byte) {
 
 func updateText(text string) bool {
 	if strings.TrimSpace(text) == "" {
-		return true
+		return false
 	}
 
 	if config.IgnoreSymbols {
@@ -151,7 +151,7 @@ func updateText(text string) bool {
 
 	mt := getMimetypes()
 
-	if slices.Contains(mt, "text/_moz_htmlcontext") || slices.Contains(mt, "chromium/x-source-url") {
+	if slices.Contains(mt, "text/_moz_htmlcontext") || slices.Contains(mt, "chromium/x-source-url") || slices.Contains(mt, "text/ico") {
 		for k := range imgTypes {
 			if slices.Contains(mt, k) {
 				return false
