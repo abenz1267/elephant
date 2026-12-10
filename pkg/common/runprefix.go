@@ -23,7 +23,7 @@ func InitRunPrefix() {
 	if err == nil && app2unit != "" {
 		xdgTerminalExec, err := exec.LookPath("xdg-terminal-exec")
 		if err == nil && xdgTerminalExec != "" {
-			runPrefix = "app2unit"
+			runPrefix = "app2unit --"
 			slog.Info("config", "runprefix autodetect", runPrefix)
 			return
 		}
@@ -53,7 +53,7 @@ func InitRunPrefix() {
 	if spid != "" {
 		systemdrun, err := exec.LookPath("systemd-run")
 		if err == nil && systemdrun != "" {
-			runPrefix = "systemd-run --user --scope"
+			runPrefix = "systemd-run --user --scope --"
 			slog.Info("config", "runprefix autodetect", runPrefix)
 			return
 		}
