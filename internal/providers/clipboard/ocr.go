@@ -1,12 +1,10 @@
 package main
 
-import (
-	"os/exec"
-	"strings"
-)
+import "strings"
 
 func runOCR(imgPath string) string {
-	cmd := exec.Command("tesseract", imgPath, "stdout")
+	cmd, cancel := timedCmd(ocrTimeout, "tesseract", imgPath, "stdout")
+	defer cancel()
 	out, err := cmd.Output()
 	if err != nil {
 		return ""
