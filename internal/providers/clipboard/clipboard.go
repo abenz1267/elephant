@@ -283,6 +283,10 @@ func Query(conn net.Conn, query string, runes []rune, _ bool, exact bool, _ uint
 	entries := []*pb.QueryResponse_Item{}
 
 	for k, v := range clipboardhistory {
+		if v == nil {
+			continue
+		}
+
 		switch currentMode {
 		case ActionPinnedOnly:
 			if !v.Pinned {
@@ -401,6 +405,18 @@ func Query(conn net.Conn, query string, runes []rune, _ bool, exact bool, _ uint
 	return entries
 }
 
+func snapshotItem(identifier string) (Item, *Item, bool) {
+	mu.Lock()
+	defer mu.Unlock()
+	orig, ok := clipboardhistory[identifier]
+	if !ok || orig == nil {
+		return Item{}, nil, false
+	}
+	cp := *orig
+	cp.URIList = slices.Clone(orig.URIList)
+	return cp, orig, true
+}
+
 func Activate(single bool, identifier, action string, query string, args string, format uint8, conn net.Conn) {
 	if action == "" {
 		action = ActionCopy
@@ -408,7 +424,10 @@ func Activate(single bool, identifier, action string, query string, args string,
 
 	switch action {
 	case ActionLocalsend:
-		item := clipboardhistory[identifier]
+		item, _, ok := snapshotItem(identifier)
+		if !ok {
+			return
+		}
 
 		var path string
 
@@ -418,11 +437,14 @@ func Activate(single bool, identifier, action string, query string, args string,
 			f, err := os.CreateTemp(os.TempDir(), "clipboard_*.txt")
 			if err != nil {
 				slog.Error(Name, "actionlocalsend", err)
+				return
 			}
 
 			_, err = f.WriteString(item.Content)
+			_ = f.Close()
 			if err != nil {
 				slog.Error(Name, "actionlocalsend", err)
+				return
 			}
 
 			path = f.Name()
@@ -447,10 +469,12 @@ func Activate(single bool, identifier, action string, query string, args string,
 	case ActionUnpause:
 		paused.Store(false)
 	case ActionImagesOnly, ActionTextOnly, ActionPinnedOnly, ActionCombined:
+		mu.Lock()
 		currentMode = action
+		mu.Unlock()
 	case ActionEdit:
-		item := clipboardhistory[identifier]
-		if item.State != StateEditable {
+		item, orig, ok := snapshotItem(identifier)
+		if !ok || item.State != StateEditable {
 			return
 		}
 
@@ -483,7 +507,8 @@ func Activate(single bool, identifier, action string, query string, args string,
 			return
 		}
 
-		tmpFile.Write([]byte(item.Content))
+		_, _ = tmpFile.Write([]byte(item.Content))
+		_ = tmpFile.Close()
 
 		var run string
 
@@ -505,27 +530,34 @@ func Activate(single bool, identifier, action string, query string, args string,
 		} else {
 			cmd.Wait()
 
-			b, _ := os.ReadFile(tmpFile.Name())
-			item.Content = string(b)
-			saveToFile()
+			b, err := os.ReadFile(tmpFile.Name())
+			if err != nil {
+				slog.Error(Name, "edit", err)
+				return
+			}
+
+			mu.Lock()
+			if cur, ok := clipboardhistory[identifier]; ok && cur == orig {
+				cur.Content = string(b)
+				saveToFileLocked()
+			}
+			mu.Unlock()
 		}
 	case ActionRemove:
 		mu.Lock()
 		defer mu.Unlock()
 
 		if _, ok := clipboardhistory[identifier]; ok {
-			if clipboardhistory[identifier].Img != "" {
+			if clipboardhistory[identifier] != nil && clipboardhistory[identifier].Img != "" {
 				_ = os.Remove(clipboardhistory[identifier].Img)
 			}
 
 			delete(clipboardhistory, identifier)
 
-			if len(clipboardhistory) != 0 {
-				setupModes()
+			setupModes()
 
-				if !slices.Contains(availableModes, currentMode) {
-					currentMode = ActionCombined
-				}
+			if !slices.Contains(availableModes, currentMode) {
+				currentMode = ActionCombined
 			}
 
 			saveToFileLocked()
@@ -534,7 +566,7 @@ func Activate(single bool, identifier, action string, query string, args string,
 		mu.Lock()
 		defer mu.Unlock()
 
-		if val, ok := clipboardhistory[identifier]; ok {
+		if val, ok := clipboardhistory[identifier]; ok && val != nil {
 			val.Pinned = false
 
 			saveToFileLocked()
@@ -545,27 +577,29 @@ func Activate(single bool, identifier, action string, query string, args string,
 		mu.Lock()
 		defer mu.Unlock()
 
-		if val, ok := clipboardhistory[identifier]; ok {
+		if val, ok := clipboardhistory[identifier]; ok && val != nil {
 			val.Pinned = true
 
-			saveToFileLocked()
-		}
+			if !slices.Contains(availableModes, ActionPinnedOnly) {
+				availableModes = append(availableModes, ActionPinnedOnly)
+			}
 
-		if !slices.Contains(availableModes, ActionPinnedOnly) {
-			availableModes = append(availableModes, ActionPinnedOnly)
+			saveToFileLocked()
 		}
 	case ActionRemoveAll:
 		mu.Lock()
 		defer mu.Unlock()
 
+		clearGen.Add(1)
+
 		for k, v := range clipboardhistory {
-			if v.Pinned {
+			if v != nil && v.Pinned {
 				continue
 			}
 
 			delete(clipboardhistory, k)
 
-			if v.Img != "" {
+			if v != nil && v.Img != "" {
 				_ = os.Remove(v.Img)
 			}
 		}
@@ -574,11 +608,19 @@ func Activate(single bool, identifier, action string, query string, args string,
 		currentMode = ActionCombined
 		setupModes()
 	case ActionCopy:
+		item, _, ok := snapshotItem(identifier)
+		if !ok {
+			return
+		}
+
 		cmd := exec.Command("sh", "-c", config.Command)
 
-		item := clipboardhistory[identifier]
 		if item.Img != "" {
-			f, _ := os.ReadFile(item.Img)
+			f, err := os.ReadFile(item.Img)
+			if err != nil {
+				slog.Error(Name, "activate", err)
+				return
+			}
 			cmd.Stdin = bytes.NewReader(f)
 		} else {
 			if len(item.URIList) > 0 {
