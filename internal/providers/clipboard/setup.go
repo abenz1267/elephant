@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/gob"
 	"fmt"
 	"log/slog"
@@ -308,16 +309,24 @@ func PrintDoc(write bool) {
 	util.PrintConfig(config, Name, write)
 }
 
-func getMimetypes() []string {
-	cmd := exec.Command("wl-paste", "--list-types")
+func timedCmd(timeout time.Duration, name string, args ...string) (*exec.Cmd, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.WaitDelay = cmdWaitDelay
+	return cmd, cancel
+}
+
+func getMimetypes() ([]string, error) {
+	cmd, cancel := timedCmd(cmdTimeout, "wl-paste", "--list-types")
+	defer cancel()
 
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		slog.Error(Name, "getMimetypes", err, "output", string(out))
-		return []string{}
+		return nil, err
 	}
 
-	return strings.Fields(string(out))
+	return strings.Fields(string(out)), nil
 }
 
 func Icon() string {

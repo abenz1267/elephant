@@ -34,6 +34,9 @@ func handleChange() {
 		slog.Error(Name, "handleChange", "failed to start wl-paste watch", "error", err)
 		return
 	}
+	defer func() {
+		_ = cmd.Wait()
+	}()
 
 	scanner := bufio.NewScanner(stdout)
 
@@ -42,36 +45,30 @@ func handleChange() {
 			continue
 		}
 
+		gen := clearGen.Load()
+
 		text, texterr := getClipboardText()
 		if texterr == nil {
-			mu.Lock()
-			ok := updateText(text)
-			if ok {
-				if !slices.Contains(availableModes, ActionTextOnly) {
-					availableModes = append(availableModes, ActionTextOnly)
-				}
-				mu.Unlock()
+			if updateTextWithGen(text, gen) {
 				continue
-			} else {
-				mu.Unlock()
 			}
+		}
+
+		if clearGen.Load() != gen {
+			continue
 		}
 
 		img, imgerr := getClipboardImage()
 		if imgerr == nil {
-			mu.Lock()
-			updateImage(img)
-			if !slices.Contains(availableModes, ActionImagesOnly) {
-				availableModes = append(availableModes, ActionImagesOnly)
-			}
-			mu.Unlock()
+			updateImageWithGen(img, gen)
 			continue
 		}
 	}
 }
 
 func getClipboardImage() ([]byte, error) {
-	cmd := exec.Command("wl-paste", "-t", "image", "-n")
+	cmd, cancel := timedCmd(cmdTimeout, "wl-paste", "-t", "image", "-n")
+	defer cancel()
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		slog.Debug(Name, "get clipboard img", string(out))
@@ -81,7 +78,8 @@ func getClipboardImage() ([]byte, error) {
 }
 
 func getClipboardText() (string, error) {
-	cmd := exec.Command("wl-paste", "-t", "text", "-n")
+	cmd, cancel := timedCmd(cmdTimeout, "wl-paste", "-t", "text", "-n")
+	defer cancel()
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		slog.Debug(Name, "get clipboard text", string(out))
@@ -91,29 +89,53 @@ func getClipboardText() (string, error) {
 }
 
 func updateImage(out []byte) {
-	mt := getMimetypes()
+	updateImageWithGen(out, clearGen.Load())
+}
+
+func updateImageWithGen(out []byte, gen uint64) {
+	mt, err := getMimetypes()
+	if err != nil {
+		return
+	}
 
 	if slices.Contains(mt, "image/x-xcf") {
-		buf := bytes.NewBuffer([]byte{})
-		cmd := exec.Command("wl-paste", "-t", "image/png")
-		cmd.Stdout = buf
-
-		cmd.Run()
-		out = buf.Bytes()
+		cmd, cancel := timedCmd(cmdTimeout, "wl-paste", "-t", "image/png")
+		pngOut, err := cmd.Output()
+		cancel()
+		if err != nil {
+			slog.Error(Name, "update image png", err)
+			return
+		}
+		out = pngOut
 	}
 
 	md5 := md5.Sum(out)
 	md5str := hex.EncodeToString(md5[:])
 
-	if val, ok := clipboardhistory[md5str]; ok {
+	mu.Lock()
+	if clearGen.Load() != gen {
+		mu.Unlock()
+		return
+	}
+	if val, ok := clipboardhistory[md5str]; ok && val != nil {
 		val.Time = time.Now()
+		if !slices.Contains(availableModes, ActionImagesOnly) {
+			availableModes = append(availableModes, ActionImagesOnly)
+		}
+		mu.Unlock()
 	} else {
-		cmd := exec.Command("identify", "-format", "%m", "-")
+		ocrEnabled := config != nil && config.OCR
+		mu.Unlock()
+
+		cmd, cancel := timedCmd(cmdTimeout, "identify", "-format", "%m", "-")
 		cmd.Stdin = bytes.NewReader(out)
 
 		res, err := cmd.CombinedOutput()
-		if err != nil {
-			slog.Error(Name, "update image", err, "msg", res)
+		cancel()
+		if err != nil || clearGen.Load() != gen {
+			if err != nil {
+				slog.Error(Name, "update image", err, "msg", res)
+			}
 			return
 		}
 
@@ -122,16 +144,37 @@ func updateImage(out []byte) {
 
 		if file := saveImg(out, ext); file != "" {
 			ocrText := ""
-			if config.OCR {
+			if ocrEnabled {
 				ocrText = runOCR(file)
 			}
 
+			mu.Lock()
+			if clearGen.Load() != gen {
+				inUse := false
+				for _, item := range clipboardhistory {
+					if item != nil && item.Img == file {
+						inUse = true
+						break
+					}
+				}
+				mu.Unlock()
+				if !inUse {
+					_ = os.Remove(file)
+				}
+				return
+			}
 			clipboardhistory[md5str] = &Item{
 				Content: ocrText,
 				Img:     file,
 				Time:    time.Now(),
 				State:   StateEditable,
 			}
+			if !slices.Contains(availableModes, ActionImagesOnly) {
+				availableModes = append(availableModes, ActionImagesOnly)
+			}
+			mu.Unlock()
+		} else {
+			return
 		}
 	}
 
@@ -139,17 +182,24 @@ func updateImage(out []byte) {
 }
 
 func updateText(text string) bool {
+	return updateTextWithGen(text, clearGen.Load())
+}
+
+func updateTextWithGen(text string, gen uint64) bool {
 	if strings.TrimSpace(text) == "" {
 		return false
 	}
 
-	if config.IgnoreSymbols {
+	if config != nil && config.IgnoreSymbols {
 		if _, ok := symbols[text]; ok {
 			return true
 		}
 	}
 
-	mt := getMimetypes()
+	mt, err := getMimetypes()
+	if err != nil {
+		return true
+	}
 
 	if slices.Contains(mt, "text/_moz_htmlcontext") || slices.Contains(mt, "chromium/x-source-url") || slices.Contains(mt, "text/ico") {
 		for k := range imgTypes {
@@ -189,7 +239,12 @@ func updateText(text string) bool {
 	md5 := md5.Sum(b)
 	md5str := hex.EncodeToString(md5[:])
 
-	if val, ok := clipboardhistory[md5str]; ok {
+	mu.Lock()
+	if clearGen.Load() != gen {
+		mu.Unlock()
+		return true
+	}
+	if val, ok := clipboardhistory[md5str]; ok && val != nil {
 		val.Time = time.Now()
 	} else {
 		if !utf8.Valid(b) {
@@ -209,6 +264,10 @@ func updateText(text string) bool {
 			}
 		}
 	}
+	if !slices.Contains(availableModes, ActionTextOnly) {
+		availableModes = append(availableModes, ActionTextOnly)
+	}
+	mu.Unlock()
 
 	scheduleSave()
 	return true
